@@ -10,6 +10,7 @@ from mmsim.latency import LatencyProfile
 from mmsim.market_maker import MarketMaker
 from mmsim.orderbook import OrderBook
 from mmsim.strategy import FixedSpreadStrategy
+from mmsim.strategy_api import GuardedStrategy, MarketState
 from mmsim.types import Order, Side
 
 
@@ -57,6 +58,9 @@ class MarketSimulator:
         self.baseline_book = OrderBook(tick_size=tick_size)
         self.baseline_mm = MarketMaker(trader_id="MM_FIXED")
         self.baseline_strategy = FixedSpreadStrategy(spread_ticks=4, tick_size=tick_size)
+
+        # Optional user strategy. None = built-in Avellaneda-Stoikov (self.mm.model).
+        self.custom_strategy: Optional[GuardedStrategy] = None
 
         self.step_count = 0
         self.current_time = 0.0
@@ -158,6 +162,60 @@ class MarketSimulator:
         ask = self._round_price(self.fair_price + half)
         self._place_quotes_on_book(self.baseline_book, self.baseline_mm, bid, ask, quote_size, "BL")
 
+    # ------------------------------------------------------------------ pluggable strategy
+    @property
+    def strategy_name(self) -> str:
+        return self.custom_strategy.name if self.custom_strategy else "Avellaneda-Stoikov"
+
+    def set_strategy(self, strategy: Optional[object]) -> None:
+        """Use ``strategy`` for the main market maker; ``None`` restores built-in Avellaneda-Stoikov.
+
+        Accepts a GuardedStrategy (from ``LoadedStrategy.make()``) or any object with ``quote(state)``.
+        """
+        if strategy is None or isinstance(strategy, GuardedStrategy):
+            self.custom_strategy = strategy
+        else:
+            self.custom_strategy = GuardedStrategy(strategy)
+
+    def build_state(self) -> MarketState:
+        """Read-only snapshot given to a user strategy."""
+        bids, asks = self.book.get_depth(max_levels=5)
+        return MarketState(
+            step=self.step_count,
+            time=self.current_time,
+            mid=self.fair_price,
+            tick_size=self.tick_size,
+            inventory=self.mm.inventory,
+            cash=self.mm.cash,
+            pnl=self.mm.mark_to_market_pnl(self.fair_price),
+            max_inventory=self.mm.max_inventory,
+            best_bid=self.book.best_bid(),
+            best_ask=self.book.best_ask(),
+            bid_depth=tuple(bids),
+            ask_depth=tuple(asks),
+        )
+
+    def _pull_mm_quotes(self) -> None:
+        """Cancel the main MM's resting quotes (strategy chose not to quote this step)."""
+        if self.mm.active_bid_id:
+            self.book.cancel_order(self.mm.active_bid_id)
+            self.mm.active_bid_id = None
+        if self.mm.active_ask_id:
+            self.book.cancel_order(self.mm.active_ask_id)
+            self.mm.active_ask_id = None
+
+    def _apply_auto_quotes(self) -> list[SimEvent]:
+        """Quote with the user strategy if one is set, otherwise with built-in Avellaneda-Stoikov."""
+        if self.custom_strategy is None:
+            bid, ask, _ = self.mm.compute_quotes(self.fair_price)
+            return self.update_mm_quotes(bid, ask, quote_size=5.0)
+
+        quotes = self.custom_strategy.quote(self.build_state())
+        if quotes is None:
+            self._pull_mm_quotes()
+            return []
+        return self.update_mm_quotes(quotes[0], quotes[1], quote_size=5.0)
+
     def flatten_mm_inventory(self) -> float:
         """Flatten MM inventory immediately at fair_price (crossing 1-tick spread penalty)."""
         q = self.mm.inventory
@@ -213,9 +271,7 @@ class MarketSimulator:
                 events.extend(q_events)
                 self._update_baseline_quotes(quote_size=5.0)
             elif auto_quote:
-                bid, ask, _ = self.mm.compute_quotes(self.fair_price)
-                q_events = self.update_mm_quotes(bid, ask, quote_size=5.0)
-                events.extend(q_events)
+                events.extend(self._apply_auto_quotes())
                 self._update_baseline_quotes(quote_size=5.0)
 
         # 3. Simulate Incoming Taker Flow
@@ -287,9 +343,7 @@ class MarketSimulator:
                 events.extend(q_events)
                 self._update_baseline_quotes(quote_size=5.0)
             elif auto_quote:
-                bid, ask, _ = self.mm.compute_quotes(self.fair_price)
-                q_events = self.update_mm_quotes(bid, ask, quote_size=5.0)
-                events.extend(q_events)
+                events.extend(self._apply_auto_quotes())
                 self._update_baseline_quotes(quote_size=5.0)
 
         # Ensure at least a QUOTE/PRICE_MOVE event is emitted per step

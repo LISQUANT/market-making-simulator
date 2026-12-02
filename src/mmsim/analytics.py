@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 import math
+import random
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Callable, Optional, Sequence
 
 from mmsim.latency import LatencyProfile
 from mmsim.simulation import FlowRegime, MarketSimulator
@@ -104,11 +105,23 @@ def run_monte_carlo_duel(
     sigma: float = 0.25,
     kappa: float = 10.0,
     rtt_ms: float = 2.0,
+    strategy_factory: Optional[Callable[[], object]] = None,
+    seed: Optional[int] = None,
 ) -> MonteCarloResult:
-    """Run n_paths independent A/B simulations (Avellaneda-Stoikov vs FixedSpread)."""
+    """Run n_paths independent A/B simulations (main strategy vs FixedSpread baseline).
+
+    The main strategy is Avellaneda-Stoikov unless ``strategy_factory`` is given: a zero-argument
+    callable returning a fresh strategy for each path, e.g. ``loaded.make`` from
+    ``load_strategy_from_file``. (The ``as_*`` fields of the result then hold that strategy's numbers.)
+
+    With ``seed`` set, path ``i`` always uses the same random numbers, so two strategies can be compared
+    on identical price paths. Note this seeds Python's global ``random`` module.
+    """
     res = MonteCarloResult(n_paths=n_paths, n_steps=n_steps)
 
-    for _ in range(n_paths):
+    for path_idx in range(n_paths):
+        if seed is not None:
+            random.seed(seed * 1_000_003 + path_idx)
         lat = LatencyProfile(
             feed_latency_ms=rtt_ms / 2.0,
             order_latency_ms=rtt_ms / 2.0,
@@ -125,6 +138,8 @@ def run_monte_carlo_duel(
         sim.mm.model.gamma = gamma
         sim.mm.model.sigma = sigma
         sim.mm.model.kappa = kappa
+        if strategy_factory is not None:
+            sim.set_strategy(strategy_factory())
 
         as_peak = 0.0
         as_dd = 0.0
